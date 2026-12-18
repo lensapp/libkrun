@@ -234,9 +234,9 @@ pub(crate) fn process_op_response(proxy: &mut super::UnixProxy, pkt: &VsockPacke
     }
 }
 
-pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) {
-    let recv_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
-    let send_off = pkt.flags() & super::uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, flags: u32) {
+    let recv_off = flags & super::uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+    let send_off = flags & super::uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
 
     let how = if recv_off && send_off {
         SD_BOTH
