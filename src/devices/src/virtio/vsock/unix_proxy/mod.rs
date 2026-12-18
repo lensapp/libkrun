@@ -11,6 +11,8 @@ use super::muxer_rxq::MuxerRxQ;
 use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, VsockPacket};
 
 use super::proxy::{AsRawFd, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate, RawFd, RecvPkt};
+#[cfg(unix)]
+use super::send_queue::SendQueue;
 
 #[cfg(windows)]
 use utils::epoll::Epoll;
@@ -48,6 +50,11 @@ pub struct UnixProxy {
     pub(crate) push_cnt: Wrapping<u32>,
     pub(crate) rx_cnt: Wrapping<u32>,
     rx_starved: bool,
+    /// The guest's bytes that the host socket did not take yet. The socket
+    /// stays non-blocking: a host peer that stops reading must stop only its
+    /// own connection, never the thread that serves every device.
+    #[cfg(unix)]
+    pub(crate) send_queue: SendQueue,
 }
 
 impl UnixProxy {
@@ -62,6 +69,8 @@ impl UnixProxy {
         path: PathBuf,
     ) -> Result<Self, ProxyError> {
         let fd = sys::create_socket(id)?;
+        #[cfg(unix)]
+        let send_budget = rxq.lock().unwrap().send_budget.clone();
         Ok(UnixProxy {
             id,
             cid,
@@ -82,6 +91,8 @@ impl UnixProxy {
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
             rx_starved: false,
+            #[cfg(unix)]
+            send_queue: SendQueue::new(defs::CONN_TX_BUF_SIZE, send_budget),
         })
     }
 
@@ -97,6 +108,8 @@ impl UnixProxy {
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Self {
         debug!("new_reverse: id={id} local_port={local_port} peer_port={peer_port}");
+        #[cfg(unix)]
+        let send_budget = rxq.lock().unwrap().send_budget.clone();
         UnixProxy {
             id,
             cid,
@@ -117,7 +130,59 @@ impl UnixProxy {
             peer_fwd_cnt: Wrapping(0),
             push_cnt: Wrapping(0),
             path: Default::default(),
+            #[cfg(unix)]
+            send_queue: SendQueue::new(defs::CONN_TX_BUF_SIZE, send_budget),
         }
+    }
+
+    /// Whether guest bytes wait for the host socket.
+    #[cfg(unix)]
+    fn has_queued(&self) -> bool {
+        !self.send_queue.is_empty()
+    }
+
+    /// Whether guest bytes wait for the host socket: the Windows proxy sends
+    /// on a non-blocking socket and queues nothing.
+    #[cfg(windows)]
+    fn has_queued(&self) -> bool {
+        false
+    }
+
+    /// The events that the proxy polls for now: `IN` while it reads the host
+    /// socket, and `OUT` while guest bytes wait for it.
+    pub(crate) fn event_interest(&self) -> EventSet {
+        let mut interest = EventSet::empty();
+        if self.status == ProxyStatus::Connected && !self.rx_starved && !self.host_read_closed {
+            interest |= EventSet::IN;
+        }
+        if self.has_queued()
+            && matches!(
+                self.status,
+                ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+            )
+        {
+            interest |= EventSet::OUT;
+        }
+        interest
+    }
+
+    /// Applies the guest's shutdown flags to the host socket. When both
+    /// directions are shut, the connection ends.
+    pub(crate) fn apply_shutdown(&mut self) -> ProxyUpdate {
+        const SHUTDOWN_MASK: u32 = uapi::VSOCK_FLAGS_SHUTDOWN_RCV | uapi::VSOCK_FLAGS_SHUTDOWN_SEND;
+
+        sys::do_shutdown(self, self.peer_shutdown);
+
+        if self.peer_shutdown != SHUTDOWN_MASK {
+            return ProxyUpdate::default();
+        }
+
+        self.push_reset();
+        let mut update = self.release();
+        self.status = ProxyStatus::Closed;
+        update.polling = Some((self.id, self.as_raw_fd(), EventSet::empty()));
+        update.signal_queue = true;
+        update
     }
 
     pub(crate) fn push_reset(&self) {
@@ -310,8 +375,9 @@ impl Proxy for UnixProxy {
         }
 
         self.status = ProxyStatus::Connected;
+        let interest = self.event_interest();
         ProxyUpdate {
-            polling: (!self.rx_starved).then(|| (self.id, self.as_raw_fd(), EventSet::IN)),
+            polling: (!interest.is_empty()).then(|| (self.id, self.as_raw_fd(), interest)),
             ..Default::default()
         }
     }
@@ -337,18 +403,11 @@ impl Proxy for UnixProxy {
         }
 
         self.peer_shutdown |= shutdown;
-        sys::do_shutdown(self, pkt);
-
-        if self.peer_shutdown != SHUTDOWN_MASK {
+        // The guest's bytes go before its shutdown: the drain applies it.
+        if self.has_queued() {
             return ProxyUpdate::default();
         }
-
-        self.push_reset();
-        let mut update = self.release();
-        self.status = ProxyStatus::Closed;
-        update.polling = Some((self.id, self.as_raw_fd(), EventSet::empty()));
-        update.signal_queue = true;
-        update
+        self.apply_shutdown()
     }
 
     fn release(&mut self) -> ProxyUpdate {
@@ -363,7 +422,7 @@ impl Proxy for UnixProxy {
         let was_starved = self.rx_starved;
         self.rx_starved = false;
         (was_starved && self.status == ProxyStatus::Connected)
-            .then(|| (self.id, self.as_raw_fd(), EventSet::IN))
+            .then(|| (self.id, self.as_raw_fd(), self.event_interest()))
     }
 }
 

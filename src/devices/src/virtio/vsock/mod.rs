@@ -14,6 +14,7 @@ mod muxer_thread;
 mod packet;
 mod proxy;
 mod reaper;
+mod send_queue;
 #[cfg(target_os = "macos")]
 mod timesync;
 #[cfg(feature = "tsi-fault-injection")]
